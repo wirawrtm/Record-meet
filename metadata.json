@@ -1,0 +1,6 @@
+{
+  "name": "NotulaSuara",
+  "description": "Aplikasi perekam rapat otomatis dengan transkripsi suara ke teks secara real-time, pemisahan pembicara presisi tinggi, dan ringkasan poin penting otomatis.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,600 @@
+import type { AudioSourceMode } from "../types/meeting";
+
+export interface StreamStopResult {
+  durationSeconds: number;
+}
+
+export interface VocalTurnSnapshot {
+  speakerLabel: string;
+  vocalHint: string;
+}
+
+function downsampleTo16k(
+  input: Float32Array,
+  inputSampleRate: number
+): Float32Array {
+  if (inputSampleRate === 16000) {
+    return input;
+  }
+  const ratio = inputSampleRate / 16000;
+  const outputLength = Math.floor(input.length / ratio);
+  const output = new Float32Array(outputLength);
+  for (let i = 0; i < outputLength; i++) {
+    const start = Math.floor(i * ratio);
+    const end = Math.min(Math.floor((i + 1) * ratio), input.length);
+    let sum = 0;
+    let count = 0;
+    for (let j = start; j < end; j++) {
+      sum += input[j];
+      count++;
+    }
+    output[i] = count > 0 ? sum / count : input[start] ?? 0;
+  }
+  return output;
+}
+
+function float32ToInt16Base64(float32: Float32Array): string {
+  const buffer = new ArrayBuffer(float32.length * 2);
+  const view = new DataView(buffer);
+  for (let i = 0; i < float32.length; i++) {
+    const clamped = Math.max(-1, Math.min(1, float32[i]));
+    view.setInt16(
+      i * 2,
+      clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff,
+      true
+    );
+  }
+  const bytes = new Uint8Array(buffer);
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+function estimatePitchHz(samples: Float32Array, sampleRate: number): number {
+  let rms = 0;
+  for (let i = 0; i < samples.length; i++) {
+    rms += samples[i] * samples[i];
+  }
+  rms = Math.sqrt(rms / samples.length);
+  if (rms < 0.015) return 0;
+
+  let zeroCrossings = 0;
+  for (let i = 1; i < samples.length; i++) {
+    if (
+      (samples[i - 1] >= 0 && samples[i] < 0) ||
+      (samples[i - 1] < 0 && samples[i] >= 0)
+    ) {
+      zeroCrossings++;
+    }
+  }
+  const durationSec = samples.length / sampleRate;
+  const estHz = zeroCrossings / (2 * durationSec);
+  return Math.round(Math.max(85, Math.min(450, estHz)));
+}
+
+/**
+ * Generates a 2-second 8kHz mono 16-bit WAV with 1-LSB sub-audible dither.
+ * Playing this loop via HTMLAudioElement + MediaSession prevents mobile/desktop
+ * OS power management from suspending Web Audio & WebSocket when the screen is locked.
+ */
+function createBackgroundKeepAliveWavUrl(): string {
+  const sampleRate = 8000;
+  const numSamples = sampleRate * 2;
+  const dataSize = numSamples * 2;
+  const buffer = new ArrayBuffer(44 + dataSize);
+  const view = new DataView(buffer);
+
+  const writeStr = (offset: number, str: string) => {
+    for (let i = 0; i < str.length; i++) {
+      view.setUint8(offset + i, str.charCodeAt(i));
+    }
+  };
+
+  writeStr(0, "RIFF");
+  view.setUint32(4, 36 + dataSize, true);
+  writeStr(8, "WAVE");
+  writeStr(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, 1, true); // Mono
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, "data");
+  view.setUint32(40, dataSize, true);
+
+  for (let i = 0; i < numSamples; i++) {
+    view.setInt16(44 + i * 2, i % 2 === 0 ? 1 : -1, true);
+  }
+
+  const blob = new Blob([buffer], { type: "audio/wav" });
+  return URL.createObjectURL(blob);
+}
+
+export class MeetingAudioController {
+  private sourceStreams: MediaStream[] = [];
+  private combinedStream: MediaStream | null = null;
+  private mixCtx: AudioContext | null = null;
+  private pcmCtx: AudioContext | null = null;
+  private processor: ScriptProcessorNode | null = null;
+  private analyser: AnalyserNode | null = null;
+  private micAnalyser: AnalyserNode | null = null;
+  private tabAnalyser: AnalyserNode | null = null;
+  private paused = false;
+  private stopped = false;
+  private startedAt = 0;
+  private accumulatedSeconds = 0;
+  private mode: AudioSourceMode = "mic";
+  private recentPitchSamples: number[] = [];
+  private speakerCentroids: number[] = [];
+  private lastChannel: "mic" | "tab" = "mic";
+  private onPcmBase64: ((base64: string) => void) | null = null;
+
+  // Screen-lock & background resilience handles
+  private wakeLockSentinel: WakeLockSentinel | null = null;
+  private keepAliveAudio: HTMLAudioElement | null = null;
+  private keepAliveUrl: string | null = null;
+  private keepAliveTimer: number | null = null;
+  private boundVisibilityHandler: (() => void) | null = null;
+
+  async start(
+    mode: AudioSourceMode,
+    onPcmBase64: (base64: string) => void,
+    onExternalStop?: () => void
+  ): Promise<void> {
+    this.mode = mode;
+    this.onPcmBase64 = onPcmBase64;
+    this.paused = false;
+    this.stopped = false;
+    this.accumulatedSeconds = 0;
+    this.recentPitchSamples = [];
+    this.speakerCentroids = [];
+
+    if (!navigator.mediaDevices) {
+      throw new Error(
+        "Browser tidak mendukung akses perangkat audio di halaman ini."
+      );
+    }
+
+    if (mode === "mic") {
+      if (!navigator.mediaDevices.getUserMedia) {
+        throw new Error("Akses mikrofon tidak tersedia di browser ini.");
+      }
+      try {
+        const micStream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
+        this.sourceStreams.push(micStream);
+        this.combinedStream = micStream;
+      } catch (err) {
+        const name = err instanceof Error ? err.name : "";
+        if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+          throw new Error(
+            "Izin mikrofon ditolak. Mohon izinkan akses mikrofon di pengaturan browser lalu coba lagi."
+          );
+        }
+        if (name === "NotFoundError" || name === "DevicesNotFoundError") {
+          throw new Error(
+            "Perangkat mikrofon tidak ditemukan. Pastikan mikrofon terhubung ke perangkat Anda."
+          );
+        }
+        throw err;
+      }
+    } else {
+      if (!navigator.mediaDevices.getDisplayMedia) {
+        throw new Error(
+          "Penangkapan audio tab tidak didukung oleh browser atau iframe ini. Buka aplikasi di tab browser penuh atau gunakan mode Mikrofon."
+        );
+      }
+
+      let displayStream: MediaStream;
+      try {
+        displayStream = await navigator.mediaDevices.getDisplayMedia({
+          video: true,
+          audio: true,
+        });
+      } catch (err) {
+        const name = err instanceof Error ? err.name : "";
+        if (name === "NotAllowedError" || name === "SecurityError") {
+          throw new Error(
+            "Penangkapan audio tab dibatalkan atau dibatasi oleh iframe. Buka aplikasi di tab baru atau gunakan mode Mikrofon."
+          );
+        }
+        throw err;
+      }
+
+      for (const videoTrack of displayStream.getVideoTracks()) {
+        videoTrack.stop();
+      }
+      const displayAudioTracks = displayStream.getAudioTracks();
+      if (displayAudioTracks.length === 0) {
+        displayStream.getTracks().forEach((t) => t.stop());
+        throw new Error(
+          'Audio tab tidak dibagikan. Saat memilih tab/layar rapat, pastikan opsi "Bagikan audio tab" dicentang.'
+        );
+      }
+      if (onExternalStop) {
+        displayAudioTracks[0].addEventListener(
+          "ended",
+          () => {
+            if (!this.stopped) {
+              onExternalStop();
+            }
+          },
+          { once: true }
+        );
+      }
+      this.sourceStreams.push(displayStream);
+
+      let micStream: MediaStream | null = null;
+      try {
+        micStream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
+        this.sourceStreams.push(micStream);
+      } catch {
+        // Continue with tab audio if mic permission is not granted
+      }
+
+      const mixCtx = new AudioContext();
+      this.mixCtx = mixCtx;
+      if (mixCtx.state === "suspended") {
+        await mixCtx.resume();
+      }
+      const dest = mixCtx.createMediaStreamDestination();
+
+      const tabSource = mixCtx.createMediaStreamSource(
+        new MediaStream(displayAudioTracks)
+      );
+      const tabAnalyser = mixCtx.createAnalyser();
+      tabAnalyser.fftSize = 64;
+      tabSource.connect(tabAnalyser);
+      tabSource.connect(dest);
+      this.tabAnalyser = tabAnalyser;
+
+      if (micStream) {
+        const micSource = mixCtx.createMediaStreamSource(micStream);
+        const micAnalyser = mixCtx.createAnalyser();
+        micAnalyser.fftSize = 64;
+        micSource.connect(micAnalyser);
+        micSource.connect(dest);
+        this.micAnalyser = micAnalyser;
+      }
+
+      this.combinedStream = dest.stream;
+    }
+
+    if (!this.combinedStream) {
+      throw new Error("Stream audio tidak tersedia.");
+    }
+
+    // Stream 16kHz PCM directly to live speech-to-text without recording audio files
+    let pcmCtx: AudioContext;
+    try {
+      pcmCtx = new AudioContext({ sampleRate: 16000 });
+    } catch {
+      pcmCtx = new AudioContext();
+    }
+    this.pcmCtx = pcmCtx;
+    if (pcmCtx.state === "suspended") {
+      await pcmCtx.resume();
+    }
+
+    pcmCtx.onstatechange = () => {
+      if (!this.stopped && !this.paused && pcmCtx.state !== "running") {
+        pcmCtx.resume().catch(() => {});
+      }
+    };
+
+    const pcmSource = pcmCtx.createMediaStreamSource(this.combinedStream);
+    const analyser = pcmCtx.createAnalyser();
+    analyser.fftSize = 64;
+    analyser.smoothingTimeConstant = 0.7;
+    this.analyser = analyser;
+
+    const processor = pcmCtx.createScriptProcessor(4096, 1, 1);
+    this.processor = processor;
+
+    const muteGain = pcmCtx.createGain();
+    muteGain.gain.value = 0;
+
+    pcmSource.connect(analyser);
+    pcmSource.connect(processor);
+    processor.connect(muteGain);
+    muteGain.connect(pcmCtx.destination);
+
+    processor.onaudioprocess = (event) => {
+      if (this.paused || !this.onPcmBase64) return;
+      const rawChannel = event.inputBuffer.getChannelData(0);
+      const resampled = downsampleTo16k(rawChannel, pcmCtx.sampleRate);
+
+      const pitch = estimatePitchHz(resampled, 16000);
+      if (pitch > 0) {
+        this.recentPitchSamples.push(pitch);
+        if (this.recentPitchSamples.length > 25) {
+          this.recentPitchSamples.shift();
+        }
+      }
+
+      if (this.mode === "tab_and_mic" && this.micAnalyser && this.tabAnalyser) {
+        const micBuf = new Uint8Array(this.micAnalyser.frequencyBinCount);
+        const tabBuf = new Uint8Array(this.tabAnalyser.frequencyBinCount);
+        this.micAnalyser.getByteFrequencyData(micBuf);
+        this.tabAnalyser.getByteFrequencyData(tabBuf);
+        const micSum = micBuf.reduce((a, b) => a + b, 0);
+        const tabSum = tabBuf.reduce((a, b) => a + b, 0);
+        if (micSum > tabSum * 1.15 && micSum > 150) {
+          this.lastChannel = "mic";
+        } else if (tabSum > 150) {
+          this.lastChannel = "tab";
+        }
+      }
+
+      const base64 = float32ToInt16Base64(resampled);
+      this.onPcmBase64(base64);
+    };
+
+    // Enable Screen Wake Lock + Background Audio Keep-Alive so transcription
+    // continues uninterrupted when the screen turns off or is locked.
+    await this.enableBackgroundAndLockPersistence();
+
+    this.startedAt = Date.now();
+  }
+
+  private async requestScreenWakeLock(): Promise<void> {
+    try {
+      if ("wakeLock" in navigator && navigator.wakeLock) {
+        this.wakeLockSentinel = await navigator.wakeLock.request("screen");
+      }
+    } catch {
+      // WakeLock may be disallowed in some iframes or when battery saver is active;
+      // background audio keep-alive below still keeps audio & WebSocket alive.
+    }
+  }
+
+  private async enableBackgroundAndLockPersistence(): Promise<void> {
+    await this.requestScreenWakeLock();
+
+    try {
+      const url = createBackgroundKeepAliveWavUrl();
+      this.keepAliveUrl = url;
+      const audio = new Audio(url);
+      audio.loop = true;
+      audio.volume = 0.01;
+      audio.setAttribute("playsinline", "true");
+      this.keepAliveAudio = audio;
+      await audio.play().catch(() => {});
+
+      if ("mediaSession" in navigator && navigator.mediaSession) {
+        navigator.mediaSession.metadata = new MediaMetadata({
+          title: "Transkrip Rapat Live Aktif",
+          artist: "NotulaSuara",
+          album: "Berjalan di Latar Belakang & Layar Terkunci",
+        });
+        navigator.mediaSession.playbackState = "playing";
+      }
+    } catch {
+      // Ignore if MediaSession is unsupported
+    }
+
+    const ensureRunning = () => {
+      if (this.stopped || this.paused) return;
+      if (this.pcmCtx && this.pcmCtx.state !== "running") {
+        this.pcmCtx.resume().catch(() => {});
+      }
+      if (this.mixCtx && this.mixCtx.state !== "running") {
+        this.mixCtx.resume().catch(() => {});
+      }
+      if (this.keepAliveAudio && this.keepAliveAudio.paused) {
+        this.keepAliveAudio.play().catch(() => {});
+      }
+      if (
+        document.visibilityState === "visible" &&
+        (!this.wakeLockSentinel || this.wakeLockSentinel.released)
+      ) {
+        void this.requestScreenWakeLock();
+      }
+    };
+
+    this.boundVisibilityHandler = ensureRunning;
+    document.addEventListener("visibilitychange", ensureRunning);
+    window.addEventListener("focus", ensureRunning);
+    this.keepAliveTimer = window.setInterval(ensureRunning, 1500);
+  }
+
+  consumeVocalTurnSnapshot(maxSpeakersHint: number | null): VocalTurnSnapshot {
+    const samples =
+      this.recentPitchSamples.length > 0 ? this.recentPitchSamples : [180];
+    const avgPitch = Math.round(
+      samples.reduce((a, b) => a + b, 0) / samples.length
+    );
+    this.recentPitchSamples = [];
+
+    if (this.mode === "tab_and_mic") {
+      if (this.lastChannel === "mic") {
+        return {
+          speakerLabel: "Pembicara 1",
+          vocalHint: `Kanal Mikrofon Lokal (~${avgPitch}Hz)`,
+        };
+      }
+      return {
+        speakerLabel: "Pembicara 2",
+        vocalHint: `Kanal Peserta Tab Online (~${avgPitch}Hz)`,
+      };
+    }
+
+    const maxClusters =
+      typeof maxSpeakersHint === "number" && maxSpeakersHint > 0
+        ? maxSpeakersHint
+        : 4;
+    const thresholdHz = 38;
+
+    let bestIndex = -1;
+    let bestDist = Infinity;
+    for (let i = 0; i < this.speakerCentroids.length; i++) {
+      const dist = Math.abs(this.speakerCentroids[i] - avgPitch);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestIndex = i;
+      }
+    }
+
+    if (
+      bestIndex === -1 ||
+      (bestDist > thresholdHz && this.speakerCentroids.length < maxClusters)
+    ) {
+      this.speakerCentroids.push(avgPitch);
+      bestIndex = this.speakerCentroids.length - 1;
+    } else if (bestIndex >= 0) {
+      this.speakerCentroids[bestIndex] = Math.round(
+        this.speakerCentroids[bestIndex] * 0.75 + avgPitch * 0.25
+      );
+    }
+
+    const speakerNum = bestIndex + 1;
+    return {
+      speakerLabel: `Pembicara ${speakerNum}`,
+      vocalHint: `Profil Vokal #${speakerNum} (~${avgPitch}Hz)`,
+    };
+  }
+
+  getAudioLevels(barCount = 20): number[] {
+    if (!this.analyser || this.paused) {
+      return Array.from({ length: barCount }, () => 0.08);
+    }
+    const data = new Uint8Array(this.analyser.frequencyBinCount);
+    this.analyser.getByteFrequencyData(data);
+    const levels: number[] = [];
+    const step = Math.max(1, Math.floor(data.length / barCount));
+    for (let i = 0; i < barCount; i++) {
+      const val = data[Math.min(i * step, data.length - 1)] / 255;
+      levels.push(Math.max(0.08, Math.min(1, val * 1.35)));
+    }
+    return levels;
+  }
+
+  pause(): void {
+    if (this.paused) return;
+    this.paused = true;
+    this.accumulatedSeconds += Math.floor((Date.now() - this.startedAt) / 1000);
+    if (this.keepAliveAudio && !this.keepAliveAudio.paused) {
+      this.keepAliveAudio.pause();
+    }
+    if ("mediaSession" in navigator && navigator.mediaSession) {
+      navigator.mediaSession.playbackState = "paused";
+    }
+  }
+
+  resume(): void {
+    if (!this.paused) return;
+    this.paused = false;
+    this.startedAt = Date.now();
+    if (this.pcmCtx && this.pcmCtx.state !== "running") {
+      this.pcmCtx.resume().catch(() => {});
+    }
+    if (this.mixCtx && this.mixCtx.state !== "running") {
+      this.mixCtx.resume().catch(() => {});
+    }
+    if (this.keepAliveAudio && this.keepAliveAudio.paused) {
+      this.keepAliveAudio.play().catch(() => {});
+    }
+    if ("mediaSession" in navigator && navigator.mediaSession) {
+      navigator.mediaSession.playbackState = "playing";
+    }
+  }
+
+  getElapsedSeconds(): number {
+    if (this.paused) {
+      return this.accumulatedSeconds;
+    }
+    if (this.startedAt === 0) return 0;
+    return (
+      this.accumulatedSeconds +
+      Math.floor((Date.now() - this.startedAt) / 1000)
+    );
+  }
+
+  async stop(): Promise<StreamStopResult> {
+    const durationSeconds = this.getElapsedSeconds();
+    this.paused = true;
+    this.stopped = true;
+    this.cleanup();
+    return { durationSeconds };
+  }
+
+  cleanup(): void {
+    if (this.keepAliveTimer !== null) {
+      window.clearInterval(this.keepAliveTimer);
+      this.keepAliveTimer = null;
+    }
+    if (this.boundVisibilityHandler) {
+      document.removeEventListener(
+        "visibilitychange",
+        this.boundVisibilityHandler
+      );
+      window.removeEventListener("focus", this.boundVisibilityHandler);
+      this.boundVisibilityHandler = null;
+    }
+    if (this.wakeLockSentinel) {
+      this.wakeLockSentinel.release().catch(() => {});
+      this.wakeLockSentinel = null;
+    }
+    if (this.keepAliveAudio) {
+      this.keepAliveAudio.pause();
+      this.keepAliveAudio.src = "";
+      this.keepAliveAudio = null;
+    }
+    if (this.keepAliveUrl) {
+      URL.revokeObjectURL(this.keepAliveUrl);
+      this.keepAliveUrl = null;
+    }
+    if ("mediaSession" in navigator && navigator.mediaSession) {
+      navigator.mediaSession.playbackState = "none";
+      navigator.mediaSession.metadata = null;
+    }
+    if (this.processor) {
+      this.processor.disconnect();
+      this.processor.onaudioprocess = null;
+      this.processor = null;
+    }
+    if (this.analyser) {
+      this.analyser.disconnect();
+      this.analyser = null;
+    }
+    if (this.micAnalyser) {
+      this.micAnalyser.disconnect();
+      this.micAnalyser = null;
+    }
+    if (this.tabAnalyser) {
+      this.tabAnalyser.disconnect();
+      this.tabAnalyser = null;
+    }
+    if (this.pcmCtx) {
+      this.pcmCtx.onstatechange = null;
+      this.pcmCtx.close().catch(() => {});
+      this.pcmCtx = null;
+    }
+    if (this.mixCtx) {
+      this.mixCtx.close().catch(() => {});
+      this.mixCtx = null;
+    }
+    for (const stream of this.sourceStreams) {
+      stream.getTracks().forEach((track) => track.stop());
+    }
+    this.sourceStreams = [];
+    this.combinedStream = null;
+    this.onPcmBase64 = null;
+  }
+}
