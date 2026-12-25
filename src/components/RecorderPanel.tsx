@@ -51,6 +51,7 @@ export const RecorderPanel: React.FC<RecorderPanelProps> = ({
   >(null);
   const [audioDevices, setAudioDevices] = useState<AudioInputDeviceInfo[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>("");
+  const [ambientMic, setAmbientMic] = useState(false);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [liveUtterances, setLiveUtterances] = useState<LiveUtterance[]>([]);
   const [savedDraft, setSavedDraft] = useState(() => loadActiveLiveDraft());
@@ -63,6 +64,12 @@ export const RecorderPanel: React.FC<RecorderPanelProps> = ({
 
   const isInIframe =
     typeof window !== "undefined" && window.self !== window.top;
+  const isMobile =
+    typeof navigator !== "undefined" &&
+    /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || "");
+  const supportsDisplayCapture =
+    typeof navigator !== "undefined" &&
+    Boolean(navigator.mediaDevices?.getDisplayMedia);
 
   const controllerRef = useRef<MeetingAudioController | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
@@ -277,7 +284,8 @@ export const RecorderPanel: React.FC<RecorderPanelProps> = ({
         () => {
           void handleStopLiveTranscription();
         },
-        selectedDeviceId || undefined
+        selectedDeviceId || undefined,
+        ambientMic
       );
 
       void listAudioInputDevices().then(setAudioDevices);
@@ -761,6 +769,30 @@ export const RecorderPanel: React.FC<RecorderPanelProps> = ({
               </div>
             )}
 
+            {sourceMode === "mic" && (
+              <div className="flex items-start sm:items-center justify-between gap-3 pb-4 border-b border-slate-100">
+                <label
+                  htmlFor="ambient-mic-toggle"
+                  className="text-xs text-slate-600 leading-relaxed cursor-pointer"
+                >
+                  <span className="font-medium text-slate-800 block sm:inline">
+                    Mode Ruangan / Speakerphone
+                  </span>
+                  <span className="hidden sm:inline"> · </span>
+                  <span className="text-slate-500">
+                    Matikan peredam gema agar suara rapat di ruangan atau speaker perangkat lain tetap tertangkap jelas di HP
+                  </span>
+                </label>
+                <input
+                  id="ambient-mic-toggle"
+                  type="checkbox"
+                  checked={ambientMic}
+                  onChange={(e) => setAmbientMic(e.target.checked)}
+                  className="mt-0.5 sm:mt-0 h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900 shrink-0 cursor-pointer"
+                />
+              </div>
+            )}
+
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div className="space-y-1">
                 <p className="text-sm font-medium text-slate-900">
@@ -770,24 +802,28 @@ export const RecorderPanel: React.FC<RecorderPanelProps> = ({
                 </p>
                 <p className="text-xs text-slate-500">
                   {sourceMode === "tab_and_mic" ? (
-                    <>
-                      Pilih <strong>&quot;Seluruh Layar&quot;</strong> + centang{" "}
-                      <strong>&quot;Bagikan audio sistem&quot;</strong> untuk WhatsApp Desktop/aplikasi PC, atau pilih Tab untuk WhatsApp Web / rapat browser.
-                      {isInIframe && (
-                        <>
-                          {" "}
-                          <a
-                            href={window.location.href}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="text-blue-700 hover:underline font-medium"
-                          >
-                            Buka di tab penuh
-                          </a>{" "}
-                          jika akses layar dibatasi iframe.
-                        </>
-                      )}
-                    </>
+                    isMobile || !supportsDisplayCapture ? (
+                      "Browser HP (Android/iOS) memblokir akses web ke audio panggilan WhatsApp demi keamanan OS. Untuk merekam percakapan WhatsApp, buka aplikasi ini di Chrome/Edge PC/Laptop bersama WhatsApp Desktop atau WhatsApp Web."
+                    ) : (
+                      <>
+                        Pilih <strong>&quot;Seluruh Layar&quot;</strong> + centang{" "}
+                        <strong>&quot;Bagikan audio sistem&quot;</strong> untuk WhatsApp Desktop/aplikasi PC, atau pilih Tab untuk WhatsApp Web / rapat browser.
+                        {isInIframe && (
+                          <>
+                            {" "}
+                            <a
+                              href={window.location.href}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="text-blue-700 hover:underline font-medium"
+                            >
+                              Buka di tab penuh
+                            </a>{" "}
+                            jika akses layar dibatasi iframe.
+                          </>
+                        )}
+                      </>
+                    )
                   ) : (
                     "Dilengkapi Screen Wake Lock & Background Audio Keep-Alive agar transkripsi tetap berjalan saat layar mati atau terkunci."
                   )}
@@ -797,7 +833,7 @@ export const RecorderPanel: React.FC<RecorderPanelProps> = ({
               <button
                 type="button"
                 onClick={() => void handleStartLiveTranscription()}
-                className="flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-slate-900 text-white text-sm font-medium hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                className="w-full sm:w-auto flex items-center justify-center gap-2 px-5 py-3 sm:py-2.5 rounded-lg bg-slate-900 text-white text-sm font-medium hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <Mic className="w-4 h-4" />
                 <span>Mulai Transkrip Live</span>
@@ -848,11 +884,11 @@ export const RecorderPanel: React.FC<RecorderPanelProps> = ({
                 </span>
               </div>
 
-              <div className="flex items-center gap-2.5 shrink-0">
+              <div className="flex items-center gap-2.5 shrink-0 w-full sm:w-auto">
                 <button
                   type="button"
                   onClick={handlePauseResume}
-                  className="flex items-center gap-2 px-4 py-2 rounded-lg border border-slate-300 bg-white text-slate-700 text-sm font-medium hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  className="flex-1 sm:flex-initial flex items-center justify-center gap-2 px-4 py-2.5 sm:py-2 rounded-lg border border-slate-300 bg-white text-slate-700 text-sm font-medium hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   {phase === "recording" ? (
                     <>
@@ -870,7 +906,7 @@ export const RecorderPanel: React.FC<RecorderPanelProps> = ({
                 <button
                   type="button"
                   onClick={handleStopLiveTranscription}
-                  className="flex items-center gap-2 px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-medium hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  className="flex-1 sm:flex-initial flex items-center justify-center gap-2 px-4 py-2.5 sm:py-2 rounded-lg bg-slate-900 text-white text-sm font-medium hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <Square className="w-3.5 h-3.5 fill-current" />
                   <span>Selesai Transkrip</span>
@@ -964,13 +1000,13 @@ export const RecorderPanel: React.FC<RecorderPanelProps> = ({
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex flex-wrap items-center gap-2.5">
+            <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center justify-between gap-3">
+              <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2.5 w-full sm:w-auto">
                 <button
                   type="button"
                   onClick={handleProcessTranscriptManual}
                   disabled={liveUtterances.length === 0}
-                  className="flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-slate-900 text-white text-sm font-medium hover:bg-slate-800 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  className="w-full sm:w-auto flex items-center justify-center gap-2 px-5 py-3 sm:py-2.5 rounded-lg bg-slate-900 text-white text-sm font-medium hover:bg-slate-800 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <Sparkles className="w-4 h-4" />
                   <span>Proses Transkrip &amp; Pemisahan Pembicara</span>
@@ -980,7 +1016,7 @@ export const RecorderPanel: React.FC<RecorderPanelProps> = ({
                   <button
                     type="button"
                     onClick={handleSaveTranscriptDirectly}
-                    className="flex items-center gap-1.5 px-4 py-2.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-sm font-medium hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    className="w-full sm:w-auto flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-sm font-medium hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                   >
                     <Check className="w-4 h-4" />
                     <span>Simpan Transkrip Langsung</span>

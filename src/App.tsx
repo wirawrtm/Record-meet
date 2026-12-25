@@ -13,6 +13,7 @@ import {
 import { Sidebar } from "./components/Sidebar";
 import { RecorderPanel } from "./components/RecorderPanel";
 import { TranscriptWorkspace } from "./components/TranscriptWorkspace";
+import { OfflineIndicator, PWAInstallButton } from "./components/PWAInstallButton";
 
 const RECOMMENDED_FIRESTORE_RULES = `rules_version = '2';
 service cloud.firestore {
@@ -198,8 +199,8 @@ export default function App() {
   }, [isRecording]);
 
   return (
-    <div className="h-screen w-full overflow-hidden flex flex-col bg-slate-50 text-slate-900">
-      <header className="h-14 shrink-0 bg-white border-b border-slate-200 px-4 sm:px-6 flex items-center justify-between gap-8">
+    <div className="h-dvh w-full overflow-hidden flex flex-col bg-slate-50 text-slate-900">
+      <header className="h-14 shrink-0 bg-white border-b border-slate-200 px-3 sm:px-6 flex items-center justify-between gap-3 sm:gap-6">
         <div className="flex items-center gap-3 min-w-0">
           <button
             type="button"
@@ -253,16 +254,17 @@ export default function App() {
           )}
         </nav>
 
-        <div className="flex items-center gap-3 shrink-0">
+        <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+          {!isRecording && <PWAInstallButton />}
           {activeSession ? (
             <button
               type="button"
               onClick={handleNewMeeting}
               disabled={isRecording}
-              className="flex items-center gap-2 px-4 py-2 rounded-lg bg-slate-900 text-white text-xs font-medium hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+              className="flex items-center gap-2 px-3 sm:px-4 py-2 rounded-lg bg-slate-900 text-white text-xs font-medium hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
             >
               <Mic className="w-3.5 h-3.5" />
-              <span>Transkrip Baru</span>
+              <span className="hidden xs:inline sm:inline">Transkrip Baru</span>
             </button>
           ) : (
             <span className="text-xs text-slate-500 whitespace-nowrap shrink-0 hidden sm:inline">
@@ -284,7 +286,7 @@ export default function App() {
           onCloseMobile={() => setMobileMenuOpen(false)}
         />
 
-        <main className="flex-1 min-w-0 overflow-y-auto">
+        <main className="flex-1 min-w-0 overflow-y-auto pb-[env(safe-area-inset-bottom)]">
           {firebaseNotice && (
             <div className="mx-4 sm:mx-6 mt-4 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900 flex flex-col gap-2.5">
               <div className="flex items-start justify-between gap-3">
@@ -353,6 +355,7 @@ export default function App() {
           )}
         </main>
       </div>
+      <OfflineIndicator />
     </div>
   );
 }

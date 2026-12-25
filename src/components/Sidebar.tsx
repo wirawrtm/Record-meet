@@ -166,7 +166,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       type="button"
                       onClick={() => setConfirmDeleteId(session.id)}
                       aria-label="Hapus sesi rapat"
-                      className="p-1.5 rounded text-slate-400 opacity-0 group-hover:opacity-100 focus:opacity-100 hover:text-rose-700 hover:bg-rose-50 transition-opacity shrink-0 cursor-pointer"
+                      className="p-1.5 rounded text-slate-400 opacity-75 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 hover:text-rose-700 hover:bg-rose-50 transition-opacity shrink-0 cursor-pointer"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                     </button>

@@ -139,9 +139,8 @@ function createBackgroundKeepAliveWavUrl(): string {
 
 export class MeetingAudioController {
   private sourceStreams: MediaStream[] = [];
-  private combinedStream: MediaStream | null = null;
-  private mixCtx: AudioContext | null = null;
   private pcmCtx: AudioContext | null = null;
+  private mixBus: GainNode | null = null;
   private processor: ScriptProcessorNode | null = null;
   private analyser: AnalyserNode | null = null;
   private micAnalyser: AnalyserNode | null = null;
@@ -167,7 +166,8 @@ export class MeetingAudioController {
     mode: AudioSourceMode,
     onPcmBase64: (base64: string) => void,
     onExternalStop?: () => void,
-    audioInputDeviceId?: string
+    audioInputDeviceId?: string,
+    ambientMic?: boolean
   ): Promise<void> {
     this.mode = mode;
     this.onPcmBase64 = onPcmBase64;
@@ -185,8 +185,8 @@ export class MeetingAudioController {
     }
 
     const audioConstraints: MediaTrackConstraints = {
-      echoCancellation: true,
-      noiseSuppression: true,
+      echoCancellation: !ambientMic,
+      noiseSuppression: !ambientMic,
       autoGainControl: true,
       ...(audioInputDeviceId ? { deviceId: { exact: audioInputDeviceId } } : {}),
     };
@@ -216,12 +216,12 @@ export class MeetingAudioController {
       if (!navigator.mediaDevices.getUserMedia) {
         throw new Error("Akses mikrofon tidak tersedia di browser ini.");
       }
+      let micStream: MediaStream;
       try {
-        const micStream = await navigator.mediaDevices.getUserMedia({
+        micStream = await navigator.mediaDevices.getUserMedia({
           audio: audioConstraints,
         });
         this.sourceStreams.push(micStream);
-        this.combinedStream = micStream;
       } catch (err) {
         const name = err instanceof Error ? err.name : "";
         if (name === "NotAllowedError" || name === "PermissionDeniedError") {
@@ -234,12 +234,37 @@ export class MeetingAudioController {
             "Perangkat mikrofon tidak ditemukan. Pastikan mikrofon terhubung ke perangkat Anda."
           );
         }
+        if (
+          name === "NotReadableError" ||
+          name === "TrackStartError" ||
+          name === "AbortError"
+        ) {
+          throw new Error(
+            "Mikrofon sedang dikunci secara eksklusif oleh aplikasi panggilan lain (seperti telepon WhatsApp di HP). Gunakan browser desktop (PC/Laptop) untuk merekam panggilan WhatsApp, atau hentikan panggilan yang mengunci mikrofon."
+          );
+        }
         throw err;
       }
+
+      if (pcmCtx.state === "suspended") {
+        await pcmCtx.resume().catch(() => {});
+      }
+
+      const mixBus = pcmCtx.createGain();
+      mixBus.gain.value = 1;
+      this.mixBus = mixBus;
+
+      const micSource = pcmCtx.createMediaStreamSource(micStream);
+      micSource.connect(mixBus);
     } else {
       if (!navigator.mediaDevices.getDisplayMedia) {
+        const isMobile = /Android|iPhone|iPad|iPod/i.test(
+          navigator.userAgent || ""
+        );
         throw new Error(
-          "Penangkapan audio WhatsApp/aplikasi tidak didukung di browser atau iframe ini. Buka aplikasi di tab browser penuh (Chrome/Edge) atau gunakan mode Mikrofon."
+          isMobile
+            ? "Browser HP (Android/iOS) memblokir situs web menangkap audio internal panggilan WhatsApp demi privasi OS. Untuk merekam panggilan WhatsApp beserta suara Anda, buka aplikasi ini di Chrome/Edge PC/Laptop bersama WhatsApp Desktop atau WhatsApp Web."
+            : "Penangkapan audio WhatsApp/aplikasi tidak didukung di browser atau iframe ini. Buka aplikasi di tab Chrome/Edge penuh atau gunakan mode Mikrofon."
         );
       }
 
@@ -278,7 +303,7 @@ export class MeetingAudioController {
             typeof window !== "undefined" && window.self !== window.top;
           throw new Error(
             inIframe
-              ? "Penangkapan audio WhatsApp/aplikasi dibatasi oleh iframe preview atau dibatalkan. Klik 'Buka di Tab Penuh' atau gunakan mode Mikrofon."
+              ? "Penangkapan audio WhatsApp/aplikasi dibatasi oleh iframe preview atau dibatalkan. Klik 'Buka di Tab Penuh' lalu pilih 'Seluruh Layar' + centang 'Bagikan audio sistem'."
               : "Penangkapan audio WhatsApp/aplikasi dibatalkan atau izin belum diberikan."
           );
         }
@@ -319,42 +344,39 @@ export class MeetingAudioController {
         // Continue with app/system/tab audio if mic permission is not granted
       }
 
-      const mixCtx = new AudioContext();
-      this.mixCtx = mixCtx;
-      if (mixCtx.state === "suspended") {
-        await mixCtx.resume().catch(() => {});
+      if (pcmCtx.state === "suspended") {
+        await pcmCtx.resume().catch(() => {});
       }
-      const dest = mixCtx.createMediaStreamDestination();
 
-      const tabSource = mixCtx.createMediaStreamSource(
+      // Mix WhatsApp/system/tab audio and local microphone directly on the same AudioContext
+      // to avoid Chromium cross-context MediaStreamAudioDestination silence issues.
+      const mixBus = pcmCtx.createGain();
+      mixBus.gain.value = 1;
+      this.mixBus = mixBus;
+
+      const tabSource = pcmCtx.createMediaStreamSource(
         new MediaStream(displayAudioTracks)
       );
-      const tabAnalyser = mixCtx.createAnalyser();
+      const tabAnalyser = pcmCtx.createAnalyser();
       tabAnalyser.fftSize = 64;
       tabSource.connect(tabAnalyser);
-      tabSource.connect(dest);
+      tabSource.connect(mixBus);
       this.tabAnalyser = tabAnalyser;
 
       if (micStream) {
-        const micSource = mixCtx.createMediaStreamSource(micStream);
-        const micAnalyser = mixCtx.createAnalyser();
+        const micSource = pcmCtx.createMediaStreamSource(micStream);
+        const micAnalyser = pcmCtx.createAnalyser();
         micAnalyser.fftSize = 64;
         micSource.connect(micAnalyser);
-        micSource.connect(dest);
+        micSource.connect(mixBus);
         this.micAnalyser = micAnalyser;
       } else {
         this.lastChannel = "tab";
       }
-
-      this.combinedStream = dest.stream;
     }
 
-    if (!this.combinedStream) {
+    if (!this.mixBus) {
       throw new Error("Stream audio tidak tersedia.");
-    }
-
-    if (pcmCtx.state === "suspended") {
-      await pcmCtx.resume().catch(() => {});
     }
 
     pcmCtx.onstatechange = () => {
@@ -363,7 +385,6 @@ export class MeetingAudioController {
       }
     };
 
-    const pcmSource = pcmCtx.createMediaStreamSource(this.combinedStream);
     const analyser = pcmCtx.createAnalyser();
     analyser.fftSize = 64;
     analyser.smoothingTimeConstant = 0.7;
@@ -375,8 +396,8 @@ export class MeetingAudioController {
     const muteGain = pcmCtx.createGain();
     muteGain.gain.value = 0;
 
-    pcmSource.connect(analyser);
-    pcmSource.connect(processor);
+    this.mixBus.connect(analyser);
+    this.mixBus.connect(processor);
     processor.connect(muteGain);
     muteGain.connect(pcmCtx.destination);
 
@@ -462,9 +483,6 @@ export class MeetingAudioController {
       if (this.stopped || this.paused) return;
       if (this.pcmCtx && this.pcmCtx.state !== "running") {
         this.pcmCtx.resume().catch(() => {});
-      }
-      if (this.mixCtx && this.mixCtx.state !== "running") {
-        this.mixCtx.resume().catch(() => {});
       }
       if (this.keepAliveAudio && this.keepAliveAudio.paused) {
         this.keepAliveAudio.play().catch(() => {});
@@ -570,11 +588,8 @@ export class MeetingAudioController {
     if (!this.paused) return;
     this.paused = false;
     this.startedAt = Date.now();
-    if (this.pcmCtx && this.pcmCtx.state !== "running") {
+    if (this.pcmCtx) {
       this.pcmCtx.resume().catch(() => {});
-    }
-    if (this.mixCtx && this.mixCtx.state !== "running") {
-      this.mixCtx.resume().catch(() => {});
     }
     if (this.keepAliveAudio && this.keepAliveAudio.paused) {
       this.keepAliveAudio.play().catch(() => {});
@@ -650,20 +665,19 @@ export class MeetingAudioController {
       this.tabAnalyser.disconnect();
       this.tabAnalyser = null;
     }
+    if (this.mixBus) {
+      this.mixBus.disconnect();
+      this.mixBus = null;
+    }
     if (this.pcmCtx) {
       this.pcmCtx.onstatechange = null;
       this.pcmCtx.close().catch(() => {});
       this.pcmCtx = null;
     }
-    if (this.mixCtx) {
-      this.mixCtx.close().catch(() => {});
-      this.mixCtx = null;
-    }
     for (const stream of this.sourceStreams) {
       stream.getTracks().forEach((track) => track.stop());
     }
     this.sourceStreams = [];
-    this.combinedStream = null;
     this.onPcmBase64 = null;
   }
 }

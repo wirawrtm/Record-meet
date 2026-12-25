@@ -487,7 +487,7 @@ export const TranscriptWorkspace: React.FC<TranscriptWorkspaceProps> = ({
                           type="button"
                           onClick={() => handleStartEditSegment(seg)}
                           aria-label="Edit segmen transkrip"
-                          className="p-1 rounded text-slate-400 opacity-0 group-hover:opacity-100 focus:opacity-100 hover:text-slate-700 hover:bg-slate-200/60 transition-opacity cursor-pointer"
+                          className="p-1.5 rounded text-slate-400 opacity-75 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 hover:text-slate-700 hover:bg-slate-200/60 transition-opacity cursor-pointer"
                         >
                           <Edit3 className="w-3.5 h-3.5" />
                         </button>
