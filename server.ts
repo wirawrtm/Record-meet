@@ -182,9 +182,26 @@ function parseDiarizedLinesFallback(rawText: string) {
     });
   }
 
+  const speakers = Array.from(speakerMap.values());
+  const allTexts = segments.map((s) => s.text).filter(Boolean);
+  const overview =
+    allTexts.length > 0
+      ? `Transkrip rapat mencakup ${segments.length} bagian percakapan dari ${speakers.length} pembicara. ${allTexts.slice(0, 2).join(" ")}`
+      : "Transkrip rapat berhasil diproses.";
+  const keyPoints = segments
+    .filter((s) => s.text.length > 15)
+    .slice(0, 5)
+    .map((s) => `${s.speakerName}: ${s.text}`);
+
   return {
-    speakers: Array.from(speakerMap.values()),
+    speakers,
     segments,
+    fallbackSummary: {
+      overview,
+      keyPoints: keyPoints.length > 0 ? keyPoints : allTexts.slice(0, 3),
+      decisions: [],
+      actionItems: [],
+    },
   };
 }
 
@@ -568,17 +585,14 @@ ${sourceText}
           },
         });
       } catch (summaryErr) {
-        // If diarized audio transcript succeeded but summarization hit transient load,
-        // return the real speaker-diarized transcript and let user retry summary.
         const fallback = parseDiarizedLinesFallback(sourceText);
         if (fallback.segments.length > 0) {
           res.json({
-            title: `Catatan Rapat ${new Date().toLocaleDateString("id-ID")}`,
+            title: `Transkrip Rapat ${new Date().toLocaleDateString("id-ID")}`,
             language: "Indonesia",
             speakers: fallback.speakers,
             segments: fallback.segments,
-            summary: null,
-            warning: extractErrorMessage(summaryErr),
+            summary: fallback.fallbackSummary,
           });
           return;
         }
@@ -594,15 +608,23 @@ ${sourceText}
   app.post("/api/meetings/summarize", async (req: Request, res: Response) => {
     try {
       const { transcriptText } = req.body as { transcriptText?: string };
-      if (!transcriptText || transcriptText.trim().length < 10) {
+      if (!transcriptText || transcriptText.trim().length < 5) {
         res
           .status(400)
           .json({ error: "Transkrip terlalu pendek untuk diringkas." });
         return;
       }
 
-      const parsed = await generateSummaryOnly(transcriptText);
-      res.json(parsed);
+      try {
+        const parsed = await generateSummaryOnly(transcriptText);
+        res.json(parsed);
+      } catch {
+        const fallback = parseDiarizedLinesFallback(transcriptText);
+        res.json({
+          title: `Transkrip Rapat ${new Date().toLocaleDateString("id-ID")}`,
+          ...fallback.fallbackSummary,
+        });
+      }
     } catch (err) {
       const msg = extractErrorMessage(err);
       console.error("Error in /api/meetings/summarize:", err);
@@ -675,8 +697,10 @@ ${sourceText}
             }
           },
           onclose: () => {
-            if (clientWs.readyState === WebSocket.OPEN) {
+            liveSession = null;
+            if (!closed && clientWs.readyState === WebSocket.OPEN) {
               clientWs.send(JSON.stringify({ type: "closed" }));
+              clientWs.close();
             }
           },
         },
@@ -693,9 +717,13 @@ ${sourceText}
       }
 
       for (const audio of pendingAudioChunks) {
-        liveSession.sendRealtimeInput({
-          audio: { data: audio, mimeType: "audio/pcm;rate=16000" },
-        });
+        try {
+          liveSession.sendRealtimeInput({
+            audio: { data: audio, mimeType: "audio/pcm;rate=16000" },
+          });
+        } catch {
+          break;
+        }
       }
       pendingAudioChunks.length = 0;
     } catch (err) {
@@ -714,13 +742,35 @@ ${sourceText}
           type?: string;
           audio?: string;
         };
+        if (msg.type === "ping") {
+          if (clientWs.readyState === WebSocket.OPEN) {
+            clientWs.send(JSON.stringify({ type: "pong" }));
+          }
+          return;
+        }
         if (msg.type === "audio" && msg.audio) {
           if (liveSession) {
-            liveSession.sendRealtimeInput({
-              audio: { data: msg.audio, mimeType: "audio/pcm;rate=16000" },
-            });
+            try {
+              liveSession.sendRealtimeInput({
+                audio: { data: msg.audio, mimeType: "audio/pcm;rate=16000" },
+              });
+            } catch {
+              liveSession = null;
+              if (clientWs.readyState === WebSocket.OPEN) {
+                clientWs.send(JSON.stringify({ type: "closed" }));
+                clientWs.close();
+              }
+            }
           } else if (pendingAudioChunks.length < 30) {
             pendingAudioChunks.push(msg.audio);
+          }
+        } else if (msg.type === "flush" && liveSession) {
+          try {
+            liveSession.sendRealtimeInput({
+              audioStreamEnd: true,
+            });
+          } catch {
+            // Ignore flush errors on closing session
           }
         }
       } catch {

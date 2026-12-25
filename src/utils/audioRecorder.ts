@@ -9,6 +9,28 @@ export interface VocalTurnSnapshot {
   vocalHint: string;
 }
 
+export interface AudioInputDeviceInfo {
+  deviceId: string;
+  label: string;
+}
+
+export async function listAudioInputDevices(): Promise<AudioInputDeviceInfo[]> {
+  if (!navigator.mediaDevices?.enumerateDevices) {
+    return [];
+  }
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    return devices
+      .filter((d) => d.kind === "audioinput")
+      .map((d, idx) => ({
+        deviceId: d.deviceId,
+        label: d.label?.trim() || `Perangkat Audio ${idx + 1}`,
+      }));
+  } catch {
+    return [];
+  }
+}
+
 function downsampleTo16k(
   input: Float32Array,
   inputSampleRate: number
@@ -144,7 +166,8 @@ export class MeetingAudioController {
   async start(
     mode: AudioSourceMode,
     onPcmBase64: (base64: string) => void,
-    onExternalStop?: () => void
+    onExternalStop?: () => void,
+    audioInputDeviceId?: string
   ): Promise<void> {
     this.mode = mode;
     this.onPcmBase64 = onPcmBase64;
@@ -153,11 +176,40 @@ export class MeetingAudioController {
     this.accumulatedSeconds = 0;
     this.recentPitchSamples = [];
     this.speakerCentroids = [];
+    this.lastChannel = "mic";
 
     if (!navigator.mediaDevices) {
       throw new Error(
         "Browser tidak mendukung akses perangkat audio di halaman ini."
       );
+    }
+
+    const audioConstraints: MediaTrackConstraints = {
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+      ...(audioInputDeviceId ? { deviceId: { exact: audioInputDeviceId } } : {}),
+    };
+
+    // Create AudioContext & unlock background keep-alive audio synchronously within
+    // the user click gesture before awaiting getUserMedia/getDisplayMedia dialogs.
+    const pcmCtx = new AudioContext();
+    this.pcmCtx = pcmCtx;
+    if (pcmCtx.state === "suspended") {
+      void pcmCtx.resume().catch(() => {});
+    }
+
+    try {
+      const keepUrl = createBackgroundKeepAliveWavUrl();
+      this.keepAliveUrl = keepUrl;
+      const keepAudio = new Audio(keepUrl);
+      keepAudio.loop = true;
+      keepAudio.volume = 0.01;
+      keepAudio.setAttribute("playsinline", "true");
+      this.keepAliveAudio = keepAudio;
+      void keepAudio.play().catch(() => {});
+    } catch {
+      // Ignore if Audio element init fails
     }
 
     if (mode === "mic") {
@@ -166,11 +218,7 @@ export class MeetingAudioController {
       }
       try {
         const micStream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-          },
+          audio: audioConstraints,
         });
         this.sourceStreams.push(micStream);
         this.combinedStream = micStream;
@@ -191,34 +239,61 @@ export class MeetingAudioController {
     } else {
       if (!navigator.mediaDevices.getDisplayMedia) {
         throw new Error(
-          "Penangkapan audio tab tidak didukung oleh browser atau iframe ini. Buka aplikasi di tab browser penuh atau gunakan mode Mikrofon."
+          "Penangkapan audio WhatsApp/aplikasi tidak didukung di browser atau iframe ini. Buka aplikasi di tab browser penuh (Chrome/Edge) atau gunakan mode Mikrofon."
         );
       }
 
       let displayStream: MediaStream;
       try {
-        displayStream = await navigator.mediaDevices.getDisplayMedia({
+        const extendedOptions = {
           video: true,
-          audio: true,
-        });
+          audio: {
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false,
+          },
+          systemAudio: "include",
+          surfaceSwitching: "include",
+          selfBrowserSurface: "exclude",
+        } as DisplayMediaStreamOptions;
+
+        try {
+          displayStream =
+            await navigator.mediaDevices.getDisplayMedia(extendedOptions);
+        } catch (optErr) {
+          const optName = optErr instanceof Error ? optErr.name : "";
+          if (optName === "TypeError" || optName === "OverconstrainedError") {
+            displayStream = await navigator.mediaDevices.getDisplayMedia({
+              video: true,
+              audio: true,
+            });
+          } else {
+            throw optErr;
+          }
+        }
       } catch (err) {
         const name = err instanceof Error ? err.name : "";
         if (name === "NotAllowedError" || name === "SecurityError") {
+          const inIframe =
+            typeof window !== "undefined" && window.self !== window.top;
           throw new Error(
-            "Penangkapan audio tab dibatalkan atau dibatasi oleh iframe. Buka aplikasi di tab baru atau gunakan mode Mikrofon."
+            inIframe
+              ? "Penangkapan audio WhatsApp/aplikasi dibatasi oleh iframe preview atau dibatalkan. Klik 'Buka di Tab Penuh' atau gunakan mode Mikrofon."
+              : "Penangkapan audio WhatsApp/aplikasi dibatalkan atau izin belum diberikan."
           );
         }
         throw err;
       }
 
+      // Disable rather than stop display video track so browsers do not terminate the capture session
       for (const videoTrack of displayStream.getVideoTracks()) {
-        videoTrack.stop();
+        videoTrack.enabled = false;
       }
       const displayAudioTracks = displayStream.getAudioTracks();
       if (displayAudioTracks.length === 0) {
         displayStream.getTracks().forEach((t) => t.stop());
         throw new Error(
-          'Audio tab tidak dibagikan. Saat memilih tab/layar rapat, pastikan opsi "Bagikan audio tab" dicentang.'
+          'Audio aplikasi tidak ikut dibagikan. Untuk WhatsApp Desktop/aplikasi PC pilih "Seluruh Layar" & centang "Bagikan audio sistem", atau untuk WhatsApp Web pilih Tab & centang "Bagikan audio tab".'
         );
       }
       if (onExternalStop) {
@@ -237,21 +312,17 @@ export class MeetingAudioController {
       let micStream: MediaStream | null = null;
       try {
         micStream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-          },
+          audio: audioConstraints,
         });
         this.sourceStreams.push(micStream);
       } catch {
-        // Continue with tab audio if mic permission is not granted
+        // Continue with app/system/tab audio if mic permission is not granted
       }
 
       const mixCtx = new AudioContext();
       this.mixCtx = mixCtx;
       if (mixCtx.state === "suspended") {
-        await mixCtx.resume();
+        await mixCtx.resume().catch(() => {});
       }
       const dest = mixCtx.createMediaStreamDestination();
 
@@ -271,6 +342,8 @@ export class MeetingAudioController {
         micSource.connect(micAnalyser);
         micSource.connect(dest);
         this.micAnalyser = micAnalyser;
+      } else {
+        this.lastChannel = "tab";
       }
 
       this.combinedStream = dest.stream;
@@ -280,16 +353,8 @@ export class MeetingAudioController {
       throw new Error("Stream audio tidak tersedia.");
     }
 
-    // Stream 16kHz PCM directly to live speech-to-text without recording audio files
-    let pcmCtx: AudioContext;
-    try {
-      pcmCtx = new AudioContext({ sampleRate: 16000 });
-    } catch {
-      pcmCtx = new AudioContext();
-    }
-    this.pcmCtx = pcmCtx;
     if (pcmCtx.state === "suspended") {
-      await pcmCtx.resume();
+      await pcmCtx.resume().catch(() => {});
     }
 
     pcmCtx.onstatechange = () => {
@@ -368,14 +433,18 @@ export class MeetingAudioController {
     await this.requestScreenWakeLock();
 
     try {
-      const url = createBackgroundKeepAliveWavUrl();
-      this.keepAliveUrl = url;
-      const audio = new Audio(url);
-      audio.loop = true;
-      audio.volume = 0.01;
-      audio.setAttribute("playsinline", "true");
-      this.keepAliveAudio = audio;
-      await audio.play().catch(() => {});
+      if (!this.keepAliveAudio) {
+        const url = createBackgroundKeepAliveWavUrl();
+        this.keepAliveUrl = url;
+        const audio = new Audio(url);
+        audio.loop = true;
+        audio.volume = 0.01;
+        audio.setAttribute("playsinline", "true");
+        this.keepAliveAudio = audio;
+      }
+      if (this.keepAliveAudio.paused) {
+        await this.keepAliveAudio.play().catch(() => {});
+      }
 
       if ("mediaSession" in navigator && navigator.mediaSession) {
         navigator.mediaSession.metadata = new MediaMetadata({
@@ -431,7 +500,7 @@ export class MeetingAudioController {
       }
       return {
         speakerLabel: "Pembicara 2",
-        vocalHint: `Kanal Peserta Tab Online (~${avgPitch}Hz)`,
+        vocalHint: `Kanal Audio Aplikasi/Tab (~${avgPitch}Hz)`,
       };
     }
 

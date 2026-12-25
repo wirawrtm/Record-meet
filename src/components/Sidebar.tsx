@@ -83,7 +83,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </p>
             <p className="text-xs text-slate-400 mt-1">
               {sessions.length === 0
-                ? "Mulai rekam atau unggah audio rapat pertama Anda."
+                ? "Mulai transkrip rapat atau panggilan pertama Anda."
                 : "Coba kata kunci lain."}
             </p>
           </div>

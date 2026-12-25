@@ -19,6 +19,7 @@ import type {
 } from "../types/meeting";
 import {
   SPEAKER_PALETTE,
+  copyToClipboard,
   downloadTextFile,
   formatDateTime,
   formatDuration,
@@ -147,12 +148,10 @@ export const TranscriptWorkspace: React.FC<TranscriptWorkspaceProps> = ({
 
   const handleCopyTranscript = async () => {
     const text = formatTranscriptPlainText(session);
-    try {
-      await navigator.clipboard.writeText(text);
+    const ok = await copyToClipboard(text);
+    if (ok) {
       setCopied(true);
       window.setTimeout(() => setCopied(false), 2000);
-    } catch {
-      // Fallback ignored
     }
   };
 

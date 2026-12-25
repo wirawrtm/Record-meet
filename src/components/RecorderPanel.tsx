@@ -12,13 +12,18 @@ import {
   RotateCcw,
   Check,
   Lock,
+  ExternalLink,
 } from "lucide-react";
 import type {
   AudioSourceMode,
   LiveUtterance,
   MeetingSession,
 } from "../types/meeting";
-import { MeetingAudioController } from "../utils/audioRecorder";
+import {
+  MeetingAudioController,
+  listAudioInputDevices,
+  type AudioInputDeviceInfo,
+} from "../utils/audioRecorder";
 import {
   SPEAKER_PALETTE,
   clearActiveLiveDraft,
@@ -38,23 +43,17 @@ export const RecorderPanel: React.FC<RecorderPanelProps> = ({
   onSessionCompleted,
   onRecordingStateChange,
 }) => {
-  const initialDraft = loadActiveLiveDraft();
-  const [sourceMode, setSourceMode] = useState<AudioSourceMode>(
-    initialDraft?.sourceMode ?? "mic"
-  );
-  const [phase, setPhase] = useState<RecorderPhase>(
-    initialDraft ? "ready" : "idle"
-  );
+  const [sourceMode, setSourceMode] = useState<AudioSourceMode>("mic");
+  const [phase, setPhase] = useState<RecorderPhase>("idle");
   const [speakerHint, setSpeakerHint] = useState<number | null>(null);
   const [manualSpeakerOverride, setManualSpeakerOverride] = useState<
     string | null
   >(null);
-  const [elapsedSeconds, setElapsedSeconds] = useState(
-    initialDraft?.durationSeconds ?? 0
-  );
-  const [liveUtterances, setLiveUtterances] = useState<LiveUtterance[]>(
-    initialDraft?.liveUtterances ?? []
-  );
+  const [audioDevices, setAudioDevices] = useState<AudioInputDeviceInfo[]>([]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string>("");
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const [liveUtterances, setLiveUtterances] = useState<LiveUtterance[]>([]);
+  const [savedDraft, setSavedDraft] = useState(() => loadActiveLiveDraft());
   const [interimText, setInterimText] = useState("");
   const [wsConnected, setWsConnected] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -62,15 +61,18 @@ export const RecorderPanel: React.FC<RecorderPanelProps> = ({
     "Memisahkan pembicara dengan akurasi tinggi & menyusun ringkasan..."
   );
 
+  const isInIframe =
+    typeof window !== "undefined" && window.self !== window.top;
+
   const controllerRef = useRef<MeetingAudioController | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimeoutRef = useRef<number | null>(null);
+  const visibilityReconnectRef = useRef<(() => void) | null>(null);
+  const flushResolverRef = useRef<(() => void) | null>(null);
   const shouldKeepSocketOpenRef = useRef(false);
   const timerRef = useRef<number | null>(null);
-  const liveUtterancesRef = useRef<LiveUtterance[]>(
-    initialDraft?.liveUtterances ?? []
-  );
-  const elapsedRef = useRef(initialDraft?.durationSeconds ?? 0);
+  const liveUtterancesRef = useRef<LiveUtterance[]>([]);
+  const elapsedRef = useRef(0);
   const interimRef = useRef("");
   const speakerHintRef = useRef<number | null>(null);
   const manualSpeakerRef = useRef<string | null>(null);
@@ -106,10 +108,32 @@ export const RecorderPanel: React.FC<RecorderPanelProps> = ({
   }, [phase, onRecordingStateChange]);
 
   useEffect(() => {
+    const refreshDevices = async () => {
+      const list = await listAudioInputDevices();
+      setAudioDevices(list);
+    };
+    void refreshDevices();
+    navigator.mediaDevices?.addEventListener?.("devicechange", refreshDevices);
+    return () => {
+      navigator.mediaDevices?.removeEventListener?.(
+        "devicechange",
+        refreshDevices
+      );
+    };
+  }, []);
+
+  useEffect(() => {
     return () => {
       shouldKeepSocketOpenRef.current = false;
       if (reconnectTimeoutRef.current) {
         window.clearTimeout(reconnectTimeoutRef.current);
+      }
+      if (visibilityReconnectRef.current) {
+        document.removeEventListener(
+          "visibilitychange",
+          visibilityReconnectRef.current
+        );
+        visibilityReconnectRef.current = null;
       }
       if (timerRef.current) window.clearInterval(timerRef.current);
       if (wsRef.current) {
@@ -158,18 +182,27 @@ export const RecorderPanel: React.FC<RecorderPanelProps> = ({
             const chosenSpeaker =
               manualSpeakerRef.current || snapshot.speakerLabel;
 
-            setLiveUtterances((prev) => [
-              ...prev,
-              {
-                id: `live_${Date.now()}_${prev.length}`,
-                timestamp: stamp,
-                text: cleanText,
-                speakerLabel: chosenSpeaker,
-                vocalHint: snapshot.vocalHint,
-              },
-            ]);
+            const nextEntry: LiveUtterance = {
+              id: `live_${Date.now()}_${liveUtterancesRef.current.length}`,
+              timestamp: stamp,
+              text: cleanText,
+              speakerLabel: chosenSpeaker,
+              vocalHint: snapshot.vocalHint,
+            };
+            liveUtterancesRef.current = [...liveUtterancesRef.current, nextEntry];
+            setLiveUtterances(liveUtterancesRef.current);
           }
           setInterimText("");
+          interimRef.current = "";
+          if (flushResolverRef.current) {
+            flushResolverRef.current();
+            flushResolverRef.current = null;
+          }
+        } else if (msg.type === "closed") {
+          setWsConnected(false);
+          if (wsRef.current === ws && shouldKeepSocketOpenRef.current) {
+            ws.close();
+          }
         } else if (msg.type === "error" && msg.message) {
           setErrorMessage(msg.message);
         }
@@ -179,8 +212,9 @@ export const RecorderPanel: React.FC<RecorderPanelProps> = ({
     };
 
     ws.onclose = () => {
+      if (wsRef.current !== ws) return;
       setWsConnected(false);
-      // Automatically reconnect while recording if the socket drops during screen lock
+      // Automatically reconnect while recording if the socket drops during screen lock or session rotation
       if (shouldKeepSocketOpenRef.current) {
         if (reconnectTimeoutRef.current) {
           window.clearTimeout(reconnectTimeoutRef.current);
@@ -189,31 +223,51 @@ export const RecorderPanel: React.FC<RecorderPanelProps> = ({
           if (shouldKeepSocketOpenRef.current) {
             wsRef.current = openTranscriptionSocket();
           }
-        }, 1200);
+        }, 800);
       }
     };
 
     ws.onerror = () => {
-      setWsConnected(false);
+      if (wsRef.current === ws) {
+        setWsConnected(false);
+      }
     };
 
     return ws;
   };
 
-  const handleStartLiveTranscription = async () => {
+  const handleStartLiveTranscription = async (
+    overrideMode?: AudioSourceMode
+  ) => {
+    const activeMode = overrideMode ?? sourceMode;
+    if (overrideMode) {
+      setSourceMode(overrideMode);
+    }
+
     clearActiveLiveDraft();
+    setSavedDraft(null);
     setErrorMessage(null);
     setLiveUtterances([]);
+    liveUtterancesRef.current = [];
     setInterimText("");
+    interimRef.current = "";
     setElapsedSeconds(0);
     elapsedRef.current = 0;
+
+    if (visibilityReconnectRef.current) {
+      document.removeEventListener(
+        "visibilitychange",
+        visibilityReconnectRef.current
+      );
+      visibilityReconnectRef.current = null;
+    }
 
     const controller = new MeetingAudioController();
     controllerRef.current = controller;
 
     try {
       await controller.start(
-        sourceMode,
+        activeMode,
         (pcmBase64) => {
           const activeWs = wsRef.current;
           if (activeWs && activeWs.readyState === WebSocket.OPEN) {
@@ -222,8 +276,11 @@ export const RecorderPanel: React.FC<RecorderPanelProps> = ({
         },
         () => {
           void handleStopLiveTranscription();
-        }
+        },
+        selectedDeviceId || undefined
       );
+
+      void listAudioInputDevices().then(setAudioDevices);
 
       shouldKeepSocketOpenRef.current = true;
       const ws = openTranscriptionSocket();
@@ -231,15 +288,26 @@ export const RecorderPanel: React.FC<RecorderPanelProps> = ({
 
       // Also reconnect immediately if screen unlocks and socket had closed
       const handleVisibilityReconnect = () => {
+        if (!shouldKeepSocketOpenRef.current) return;
+        const current = wsRef.current;
         if (
-          shouldKeepSocketOpenRef.current &&
-          (!wsRef.current ||
-            wsRef.current.readyState === WebSocket.CLOSED ||
-            wsRef.current.readyState === WebSocket.CLOSING)
+          !current ||
+          current.readyState === WebSocket.CLOSED ||
+          current.readyState === WebSocket.CLOSING
         ) {
           wsRef.current = openTranscriptionSocket();
+        } else if (
+          document.visibilityState === "visible" &&
+          current.readyState === WebSocket.OPEN
+        ) {
+          try {
+            current.send(JSON.stringify({ type: "ping" }));
+          } catch {
+            wsRef.current = openTranscriptionSocket();
+          }
         }
       };
+      visibilityReconnectRef.current = handleVisibilityReconnect;
       document.addEventListener("visibilitychange", handleVisibilityReconnect);
 
       setPhase("recording");
@@ -284,35 +352,74 @@ export const RecorderPanel: React.FC<RecorderPanelProps> = ({
       window.clearTimeout(reconnectTimeoutRef.current);
       reconnectTimeoutRef.current = null;
     }
+    if (visibilityReconnectRef.current) {
+      document.removeEventListener(
+        "visibilitychange",
+        visibilityReconnectRef.current
+      );
+      visibilityReconnectRef.current = null;
+    }
     stopTimer();
 
-    if (wsRef.current) {
-      wsRef.current.close();
-      wsRef.current = null;
-    }
-
-    const capturedLive = [...liveUtterancesRef.current];
-    if (interimRef.current.trim()) {
-      const snapshot = controllerRef.current?.consumeVocalTurnSnapshot(
-        speakerHintRef.current
-      );
-      capturedLive.push({
-        id: `live_tail_${Date.now()}`,
-        timestamp: formatDuration(elapsedRef.current),
-        text: interimRef.current.trim(),
-        speakerLabel:
-          manualSpeakerRef.current || snapshot?.speakerLabel || "Pembicara 1",
-        vocalHint: snapshot?.vocalHint,
-      });
-    }
-    setLiveUtterances(capturedLive);
-    setInterimText("");
+    const tailSnapshot = controllerRef.current?.consumeVocalTurnSnapshot(
+      speakerHintRef.current
+    );
 
     if (controllerRef.current) {
       const result = await controllerRef.current.stop();
       controllerRef.current = null;
       setElapsedSeconds(result.durationSeconds);
       elapsedRef.current = result.durationSeconds;
+    }
+
+    // Flush any pending buffered speech from Gemini Live before closing the socket
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      try {
+        await new Promise<void>((resolve) => {
+          let settled = false;
+          const done = () => {
+            if (settled) return;
+            settled = true;
+            flushResolverRef.current = null;
+            resolve();
+          };
+          flushResolverRef.current = done;
+          wsRef.current?.send(JSON.stringify({ type: "flush" }));
+          window.setTimeout(done, interimRef.current.trim() ? 1500 : 750);
+        });
+      } catch {
+        flushResolverRef.current = null;
+      }
+    }
+
+    if (wsRef.current) {
+      const socketToClose = wsRef.current;
+      wsRef.current = null;
+      socketToClose.close();
+    }
+
+    const capturedLive = [...liveUtterancesRef.current];
+    if (interimRef.current.trim()) {
+      capturedLive.push({
+        id: `live_tail_${Date.now()}`,
+        timestamp: formatDuration(elapsedRef.current),
+        text: interimRef.current.trim(),
+        speakerLabel:
+          manualSpeakerRef.current ||
+          tailSnapshot?.speakerLabel ||
+          "Pembicara 1",
+        vocalHint: tailSnapshot?.vocalHint,
+      });
+    }
+    setLiveUtterances(capturedLive);
+    setInterimText("");
+
+    if (capturedLive.length === 0) {
+      setPhase("idle");
+      setErrorMessage(
+        "Belum ada suara percakapan yang terdeteksi selama sesi berlangsung. Pastikan mikrofon aktif dan berbicara dengan jelas."
+      );
+      return;
     }
 
     setPhase("ready");
@@ -475,16 +582,93 @@ export const RecorderPanel: React.FC<RecorderPanelProps> = ({
               <p className="mt-0.5 text-rose-800">{errorMessage}</p>
             </div>
           </div>
-          {liveUtterances.length > 0 &&
-            (phase === "idle" || phase === "ready") && (
-              <button
-                type="button"
-                onClick={handleSaveTranscriptDirectly}
-                className="px-3.5 py-2 rounded-lg bg-white border border-rose-300 text-xs font-medium text-rose-800 hover:bg-rose-100 whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                Simpan Transkrip Langsung
-              </button>
-            )}
+          <div className="flex items-center gap-2 shrink-0 flex-wrap">
+            {phase === "idle" &&
+              sourceMode === "tab_and_mic" &&
+              isInIframe &&
+              (errorMessage.toLowerCase().includes("iframe") ||
+                errorMessage.toLowerCase().includes("tab") ||
+                errorMessage.toLowerCase().includes("whatsapp")) && (
+                <a
+                  href={window.location.href}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-rose-300 bg-white text-xs font-medium text-rose-900 hover:bg-rose-100 whitespace-nowrap shrink-0"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>Buka di Tab Penuh</span>
+                </a>
+              )}
+            {phase === "idle" &&
+              sourceMode === "tab_and_mic" &&
+              (errorMessage.toLowerCase().includes("tab") ||
+                errorMessage.toLowerCase().includes("whatsapp") ||
+                errorMessage.toLowerCase().includes("aplikasi")) && (
+                <button
+                  type="button"
+                  onClick={() => void handleStartLiveTranscription("mic")}
+                  className="px-3.5 py-2 rounded-lg bg-slate-900 text-xs font-medium text-white hover:bg-slate-800 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  Gunakan Mikrofon
+                </button>
+              )}
+            {liveUtterances.length > 0 &&
+              (phase === "idle" || phase === "ready") && (
+                <button
+                  type="button"
+                  onClick={handleSaveTranscriptDirectly}
+                  className="px-3.5 py-2 rounded-lg bg-white border border-rose-300 text-xs font-medium text-rose-800 hover:bg-rose-100 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  Simpan Transkrip Langsung
+                </button>
+              )}
+            <button
+              type="button"
+              onClick={() => setErrorMessage(null)}
+              className="px-3 py-1.5 rounded-lg text-xs font-medium text-rose-700 hover:bg-rose-100 cursor-pointer"
+            >
+              Tutup
+            </button>
+          </div>
+        </div>
+      )}
+
+      {savedDraft && phase === "idle" && (
+        <div className="rounded-xl border border-slate-200 bg-white p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="text-sm text-slate-700">
+            <p className="font-semibold text-slate-900">
+              Draf transkrip sebelumnya ditemukan ({savedDraft.liveUtterances.length} baris)
+            </p>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Anda dapat melanjutkan pemrosesan draf tersebut atau memulai sesi baru.
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setSourceMode(savedDraft.sourceMode);
+                setElapsedSeconds(savedDraft.durationSeconds);
+                elapsedRef.current = savedDraft.durationSeconds;
+                setLiveUtterances(savedDraft.liveUtterances);
+                setSavedDraft(null);
+                setPhase("ready");
+              }}
+              className="px-3.5 py-2 rounded-lg bg-slate-900 text-white text-xs font-medium hover:bg-slate-800 whitespace-nowrap cursor-pointer"
+            >
+              Buka Draf Transkrip
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                clearActiveLiveDraft();
+                setSavedDraft(null);
+              }}
+              className="px-3 py-2 rounded-lg border border-slate-200 text-xs font-medium text-slate-600 hover:bg-slate-50 whitespace-nowrap cursor-pointer"
+            >
+              Hapus Draf
+            </button>
+          </div>
         </div>
       )}
 
@@ -519,7 +703,7 @@ export const RecorderPanel: React.FC<RecorderPanelProps> = ({
                     }`}
                   >
                     <Monitor className="w-3.5 h-3.5" />
-                    <span>Rapat Online (Tab + Mic)</span>
+                    <span>WhatsApp / Aplikasi + Mic</span>
                   </button>
                 </div>
               </div>
@@ -553,23 +737,66 @@ export const RecorderPanel: React.FC<RecorderPanelProps> = ({
               </div>
             </div>
 
+            {audioDevices.length > 1 && (
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-4 border-b border-slate-100">
+                <label
+                  htmlFor="audio-input-select"
+                  className="text-xs font-medium text-slate-600"
+                >
+                  Perangkat Input Audio (Mikrofon / Stereo Mix / Virtual Audio)
+                </label>
+                <select
+                  id="audio-input-select"
+                  value={selectedDeviceId}
+                  onChange={(e) => setSelectedDeviceId(e.target.value)}
+                  className="text-xs bg-white border border-slate-200 rounded-lg px-3 py-1.5 text-slate-800 max-w-xs focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                >
+                  <option value="">Bawaan Sistem (Default)</option>
+                  {audioDevices.map((dev) => (
+                    <option key={dev.deviceId} value={dev.deviceId}>
+                      {dev.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div className="space-y-1">
                 <p className="text-sm font-medium text-slate-900">
                   {sourceMode === "mic"
-                    ? "Transkripsikan pembicaraan rapat langsung dari mikrofon ke teks."
-                    : "Transkripsikan suara peserta dari tab Google Meet / Zoom / Teams beserta mikrofon Anda."}
+                    ? "Transkripsikan pembicaraan langsung dari mikrofon atau perangkat input audio ke teks."
+                    : "Transkripsikan suara panggilan WhatsApp (Desktop/Web), Zoom, Discord, Telegram, atau aplikasi lain beserta mikrofon Anda."}
                 </p>
                 <p className="text-xs text-slate-500">
-                  {sourceMode === "tab_and_mic"
-                    ? 'Pilih tab rapat lalu centang "Bagikan audio tab/sistem". Tetap aktif di latar belakang maupun saat layar terkunci.'
-                    : "Dilengkapi Screen Wake Lock & Background Audio Keep-Alive agar transkripsi tetap berjalan saat layar mati atau terkunci."}
+                  {sourceMode === "tab_and_mic" ? (
+                    <>
+                      Pilih <strong>&quot;Seluruh Layar&quot;</strong> + centang{" "}
+                      <strong>&quot;Bagikan audio sistem&quot;</strong> untuk WhatsApp Desktop/aplikasi PC, atau pilih Tab untuk WhatsApp Web / rapat browser.
+                      {isInIframe && (
+                        <>
+                          {" "}
+                          <a
+                            href={window.location.href}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="text-blue-700 hover:underline font-medium"
+                          >
+                            Buka di tab penuh
+                          </a>{" "}
+                          jika akses layar dibatasi iframe.
+                        </>
+                      )}
+                    </>
+                  ) : (
+                    "Dilengkapi Screen Wake Lock & Background Audio Keep-Alive agar transkripsi tetap berjalan saat layar mati atau terkunci."
+                  )}
                 </p>
               </div>
 
               <button
                 type="button"
-                onClick={handleStartLiveTranscription}
+                onClick={() => void handleStartLiveTranscription()}
                 className="flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-slate-900 text-white text-sm font-medium hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <Mic className="w-4 h-4" />
